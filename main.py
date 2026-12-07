@@ -9,6 +9,8 @@ import logging
 import math
 import os
 import random
+import shutil
+import unicodedata
 import signal
 import socket
 import sqlite3
@@ -24,8 +26,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Deque, Dict, Iterable, List, Optional, Tuple, Union
 
-APP_NAME = "cgnet-anomaly"
-APP_VERSION = "0.5.0"
+APP_NAME = "dune"
+APP_VERSION = "1.0.0"
 
 RATE_METRICS = (
     "rx_bps",
@@ -54,6 +56,7 @@ class InterfaceCounters:
 @dataclass(slots=True)
 class InterfaceIdentity:
     name: str
+    ifindex: Optional[int] = None
     operstate: str = "unknown"
     carrier: Optional[int] = None
     mtu: Optional[int] = None
@@ -133,7 +136,7 @@ class RollingStats:
 
     @property
     def stdev(self) -> float:
-        return math.sqrt(self.variance)
+        return math.sqrt(max(0.0, self.variance))
 
 
 @dataclass(slots=True)
@@ -208,7 +211,7 @@ class AnomalyEvent:
     baseline_mean: float
     baseline_stdev: float
     zscore: float
-    ratio: float
+    ratio: Optional[float]
     tags: List[str] = field(default_factory=list)
 
 
@@ -443,6 +446,7 @@ class LinuxNetReader(SampleProvider):
         base = Path("/sys/class/net") / iface
         return InterfaceIdentity(
             name=iface,
+            ifindex=TextReader.read_int(base / "ifindex"),
             operstate=TextReader.read_text(base / "operstate") or "unknown",
             carrier=TextReader.read_int(base / "carrier"),
             mtu=TextReader.read_int(base / "mtu"),
@@ -461,12 +465,14 @@ class LinuxNetReader(SampleProvider):
         names = list(selected) if selected is not None else self.list_interfaces()
         result: Dict[str, InterfaceSample] = {}
         for iface in names:
+            if iface not in counters:
+                continue
             identity = self.get_identity(iface, ipv6_map)
             result[iface] = InterfaceSample(
                 timestamp_wall=now_wall,
                 timestamp_mono=now_mono,
                 identity=identity,
-                counters=counters.get(iface, InterfaceCounters()),
+                counters=counters[iface],
             )
         return result
 
@@ -477,6 +483,9 @@ class ReplayReader(SampleProvider):
         self.frames = self._load_frames()
         self.index = 0
         self.frame_count = len(self.frames)
+        self.sample_interval = 2.0
+        self.sequence = 0
+        self.epoch = time.monotonic()
 
     def _load_frames(self) -> List[Dict[str, Any]]:
         if not self.path.exists():
@@ -496,10 +505,12 @@ class ReplayReader(SampleProvider):
         
         frame = self.frames[self.index]
         self.index += 1
+        self.sequence += 1
         
         now_wall = time.time()
         now_mono = time.monotonic()
 
+        now_mono = self.epoch + self.sequence * self.sample_interval
         names_filter = set(selected) if selected is not None else None
         result: Dict[str, InterfaceSample] = {}
         interfaces = frame.get("interfaces", {})
@@ -800,7 +811,7 @@ class EventStore:
         if not self.jsonl_path:
             return
         record = asdict(event)
-        line = json.dumps(record, ensure_ascii=False) + "\n"
+        line = json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n"
         try:
             parent = Path(self.jsonl_path).expanduser().resolve().parent
             parent.mkdir(parents=True, exist_ok=True)
@@ -836,7 +847,7 @@ class EventStore:
                         event.baseline_mean,
                         event.baseline_stdev,
                         event.zscore,
-                        event.ratio,
+                        event.ratio if event.ratio is not None else -1.0,
                         json.dumps(event.tags, ensure_ascii=False),
                     ),
                 )
@@ -855,7 +866,8 @@ class AnomalyEngine:
     def __init__(self, policy: ThresholdPolicy, initial_event_id: int = 0) -> None:
         self.policy = policy
         self._event_id = max(0, initial_event_id)
-        self._last_event_times: Dict[Tuple[str, str, str], float] = {}
+        self._last_event_times: Dict[Tuple[str, str, str], Tuple[float, str]] = {}
+        self.detected = False
         self._lock = threading.RLock()
 
     def next_event_id(self) -> int:
@@ -884,12 +896,14 @@ class AnomalyEngine:
     ) -> Optional[AnomalyEvent]:
         if math.isnan(value) or math.isinf(value):
             return None
+        self.detected = True
         key = (iface, category, metric)
         with self._lock:
             last_ts = self._last_event_times.get(key)
-            if last_ts is not None and (ts_mono - last_ts) < self.policy.cooldown_seconds:
-                return None
-            self._last_event_times[key] = ts_mono
+            if last_ts is not None and (ts_mono - last_ts[0]) < self.policy.cooldown_seconds:
+                if not (severity == "critical" and last_ts[1] != "critical"):
+                    return None
+            self._last_event_times[key] = (ts_mono, severity)
         return AnomalyEvent(
             event_id=self.next_event_id(),
             ts_wall=ts_wall,
@@ -903,7 +917,7 @@ class AnomalyEngine:
             baseline_mean=baseline_mean,
             baseline_stdev=baseline_stdev,
             zscore=zscore,
-            ratio=ratio,
+            ratio=ratio if math.isfinite(ratio) else None,
             tags=list(tags or []),
         )
 
@@ -1098,6 +1112,7 @@ class AnomalyEngine:
         rates: InterfaceRates,
         state: InterfaceState,
     ) -> List[AnomalyEvent]:
+        self.detected = False
         events: List[AnomalyEvent] = []
         baseline = state.baseline
 
@@ -1207,7 +1222,7 @@ class HealthEvaluator:
         else:
             status = "healthy"
 
-        return InterfaceHealth(status=status, score=score, reasons=sorted(set(reasons)), last_evaluated_wall=now_wall)
+        return InterfaceHealth(status=status, score=min(100, score), reasons=sorted(set(reasons)), last_evaluated_wall=now_wall)
 
 
 class MonitorState:
@@ -1236,10 +1251,7 @@ class MonitorState:
         elif self.config.replay_path:
             names = []
             if hasattr(self.reader, "frames") and getattr(self.reader, "frames"):
-                first_frame = getattr(self.reader, "frames")[0]
-                interfaces = first_frame.get("interfaces", {}) if isinstance(first_frame, dict) else {}
-                if isinstance(interfaces, dict):
-                    names = sorted(interfaces.keys())
+                names = sorted({name for frame in self.reader.frames if isinstance(frame, dict) for name in frame.get("interfaces", {}) if isinstance(frame.get("interfaces"), dict)})
         else:
             now = time.monotonic()
             linux_reader = self.reader
@@ -1382,7 +1394,7 @@ class MonitorState:
     def maybe_update_baseline(self, state: InterfaceState, rates: InterfaceRates, events: List[AnomalyEvent]) -> None:
         if rates.elapsed_us <= 0 or rates.counter_reset:
             return
-        if self.config.policy.anomaly_freeze_baseline and events:
+        if self.config.policy.anomaly_freeze_baseline and self.engine.detected:
             return
         state.baseline.push(rates, self.config.policy.baseline_window)
 
@@ -1401,6 +1413,10 @@ class MonitorState:
                     ),
                 )
                 prev = state.latest
+                if prev is not None and prev.identity.ifindex != sample.identity.ifindex:
+                    state.baseline = InterfaceBaseline()
+                    state.baseline_restarts += 1
+                    prev = None
                 state.previous = prev
                 state.latest = sample
                 rates = RateCalculator.calculate(prev, sample)
@@ -1457,6 +1473,10 @@ class MonitorState:
             to_remove = [iface for iface in self.interfaces if iface not in samples]
             for iface in to_remove:
                 del self.interfaces[iface]
+                with self.engine._lock:
+                    for key in list(self.engine._last_event_times):
+                        if key[0] == iface:
+                            del self.engine._last_event_times[key]
 
             self.cycles += 1
             self.last_tick_wall = time.time()
@@ -1500,7 +1520,7 @@ class JsonResponse:
     @staticmethod
     def send(handler: BaseHTTPRequestHandler, code: int, payload: Any) -> None:
         try:
-            body = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+            body = json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8")
         except (TypeError, ValueError, OverflowError) as e:
             error_body = json.dumps({"error": "serialization failed", "detail": str(e)}).encode("utf-8")
             handler.send_response(HTTPStatus.INTERNAL_SERVER_ERROR)
@@ -1519,6 +1539,33 @@ class JsonResponse:
             handler.send_header("Access-Control-Allow-Headers", "Content-Type")
         handler.end_headers()
         handler.wfile.write(body)
+
+
+class BoundedHTTPServer(ThreadingHTTPServer):
+    def __init__(self, address, handler):
+        self.slots = threading.BoundedSemaphore(32)
+        super().__init__(address, handler)
+
+    def get_request(self):
+        conn, address = super().get_request()
+        conn.settimeout(5.0)
+        return conn, address
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
 
 
 class ApiHandler(BaseHTTPRequestHandler):
@@ -1565,6 +1612,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                     "endpoints": [
                         "/health",
                         "/metrics",
+                        "/prometheus",
                         "/v1/status",
                         "/v1/summary",
                         "/v1/interfaces",
@@ -1577,7 +1625,22 @@ class ApiHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/health":
-            JsonResponse.send(self, HTTPStatus.OK, {"status": "ok", "time": time.time()})
+            with state.lock:
+                ready = state.last_tick_mono is not None and time.monotonic() - state.last_tick_mono < max(5.0, state.config.interval * 3)
+            JsonResponse.send(self, HTTPStatus.OK if ready else HTTPStatus.SERVICE_UNAVAILABLE, {"status": "ok" if ready else "stale", "time": time.time()})
+            return
+
+        if path == "/prometheus":
+            summary = state.summary()
+            body = (f"dune_cycles_total {summary['cycles']}\n"
+                    f"dune_interfaces {summary['interface_count']}\n"
+                    f"dune_events_total {summary['events_total']}\n"
+                    f"dune_uptime_seconds {summary['uptime']}\n").encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; version=0.0.4")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
             return
 
         if path == "/metrics":
@@ -1685,7 +1748,7 @@ class ConsoleRenderer:
             lines: List[str] = []
             ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
             avg_cycle = (sum(state.cycle_times) / len(state.cycle_times) * 1000) if state.cycle_times else 0
-            lines.append(f"{APP_NAME} {APP_VERSION}  time={ts}  cycles={state.cycles}  mode={state.mode_name()}  sort={sort_key}  filter={status_filter}  cycle_ms={avg_cycle:.1f}")
+            lines.append(f"D U N E  /  NETWORK ANOMALY OBSERVATORY  {APP_VERSION}  time={ts}  cycles={state.cycles}  mode={state.mode_name()}  sort={sort_key}  filter={status_filter}  cycle_ms={avg_cycle:.1f}")
             lines.append(
                 f"{'IFACE':<12} {'STATE':<12} {'HEALTH':<10} {'SCORE':>6} {'RX':>14} {'TX':>14} {'RX PPS':>12} {'TX PPS':>12} {'EVENTS':>8}"
             )
@@ -1717,9 +1780,22 @@ class ConsoleRenderer:
                     wall = time.strftime("%H:%M:%S", time.localtime(event.ts_wall))
                     lines.append(
                         f"{wall} {event.severity.upper():<8} {event.iface:<12} "
-                        f"{event.metric:<12} {event.message} value={event.value:.4f} ratio={event.ratio:.3f} z={event.zscore:.3f}"
+                        f"{event.metric:<12} {event.message} value={event.value:.4f} ratio={format(event.ratio, '.3f') if event.ratio is not None else 'n/a'} z={event.zscore:.3f}"
                     )
-            return "\n".join(lines)
+            width = shutil.get_terminal_size((120, 24)).columns
+            colored = sys.stdout.isatty() and not os.getenv("NO_COLOR") and os.getenv("TERM") != "dumb"
+            output = []
+            for index, line in enumerate(lines):
+                clean = "".join(ch if not unicodedata.category(ch).startswith("C") else "?" for ch in line)[:width]
+                color = "219;196;156" if index < 3 else "167;198;217"
+                if "critical" in clean.lower():
+                    color = "229;161;139"
+                elif "healthy" in clean.lower():
+                    color = "157;189;168"
+                elif "warning" in clean.lower():
+                    color = "216;180;138"
+                output.append(f"\033[38;2;{color}m{clean}\033[0m" if colored else clean)
+            return "\n".join(output)
 
 
 def parse_list(value: Optional[str]) -> List[str]:
@@ -1762,8 +1838,8 @@ def validate_interval(value: float, name: str) -> float:
 
 
 def validate_history(value: int, name: str) -> int:
-    if value <= 0:
-        raise ValueError(f"{name} must be greater than 0")
+    if not 1 <= value <= 100000:
+        raise ValueError(f"{name} must be between 1 and 100000")
     return value
 
 
@@ -1939,7 +2015,9 @@ def create_reader(config: MonitorConfig) -> SampleProvider:
     if config.selftest_mode:
         return SelfTestReader(config.selftest_interfaces, config.selftest_seed)
     if config.replay_path:
-        return ReplayReader(config.replay_path)
+        reader = ReplayReader(config.replay_path)
+        reader.sample_interval = config.interval
+        return reader
     return LinuxNetReader()
 
 
@@ -1978,7 +2056,7 @@ def main() -> int:
     ApiHandler.state_ref = state
     ApiHandler.rate_limiter = RateLimiter(config.api_rate_limit)
     ApiHandler.enable_cors = config.enable_cors
-    server = ThreadingHTTPServer((config.bind_host, config.bind_port), ApiHandler)
+    server = BoundedHTTPServer((config.bind_host, config.bind_port), ApiHandler)
     server_thread = threading.Thread(target=server.serve_forever, name="api-server", daemon=True)
 
     worker.start()
